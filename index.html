@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blocking Waste Bin</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.4 system-ui,Arial,sans-serif;color:#000;background:#fff}
+main{max-width:960px;margin:0 auto;padding:12px}
+h1{font-size:20px;margin:0 0 10px}
+fieldset{border:0;padding:0;margin:0 0 10px;display:flex;gap:8px}
+legend{font-weight:700;margin-bottom:6px;padding:0}
+fieldset label{flex:1}
+fieldset input{position:absolute;opacity:0}
+fieldset span{display:block;padding:14px 6px;min-height:48px;border:2px solid #000;text-align:center;font-weight:700;cursor:pointer}
+fieldset input:checked+span{background:#000;color:#fff}
+:focus-visible{outline:3px solid #000;outline-offset:2px}
+#verdict{padding:12px 14px;border:2px solid #000;font-size:30px;font-weight:800}
+#verdict.accept{background:#000;color:#fff}
+#verdict.block{border:6px double #000}
+#verdict.check{border-style:dashed}
+#verdict.sim{border-style:dotted}
+#msg{font-size:20px;margin:8px 0;min-height:1.4em}
+.vw{position:relative;background:#000;aspect-ratio:4/3;width:100%;max-height:70vh;margin:0 auto}
+.vw video,.vw img,.vw canvas{position:absolute;inset:0;width:100%;height:100%}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+button,select,input[type=text]{font:inherit;border:2px solid #000;background:#fff;color:#000;padding:8px 12px;min-height:44px}
+button{font-weight:700;cursor:pointer}
+button:disabled{opacity:.4}
+small,.hint{font-size:14px}
+#read,#hw{margin:4px 0;font-size:14px}
+details{border:2px solid #000;padding:8px 12px;margin-top:14px}
+summary{font-weight:700;cursor:pointer}
+.f{display:flex;flex-wrap:wrap;gap:10px;align-items:end;margin:10px 0}
+.f label{display:flex;flex-direction:column;gap:2px;font-size:14px}
+table{border-collapse:collapse;font-size:13px;margin:8px 0}
+th,td{border:1px solid #000;padding:3px 7px;text-align:right}
+th:first-child,td:first-child{text-align:left}
+td.d{font-weight:800;background:#ddd}
+.scroll{overflow-x:auto}
+#log{max-height:150px;overflow:auto;font-size:13px;border:1px solid #000;padding:6px}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3"></script>
+</head>
+<body>
+<main>
+<h1>Blocking Waste Bin</h1>
+
+<fieldset id="bins"><legend>This bin takes</legend></fieldset>
+
+<div id="verdict" aria-live="polite">Loading</div>
+<div id="msg"></div>
+
+<div class="vw" id="vw">
+  <video id="video" playsinline muted hidden></video>
+  <img id="img" alt="Test image" hidden>
+  <canvas id="cv" hidden></canvas>
+</div>
+<div id="read"></div>
+
+<div class="row">
+  <button id="start" disabled>Start camera</button>
+  <button id="stop">Stop</button>
+  <button id="up">Test with image (no gate)</button>
+  <input type="file" id="file" accept="image/*" hidden>
+  <button id="conn">Connect Arduino</button>
+</div>
+<div id="hw"></div>
+
+<details>
+<summary>Research</summary>
+
+<div class="f">
+  <label>Model URL or folder (Teachable Machine, TensorFlow.js export)
+    <input type="text" id="tmUrl" size="44" placeholder="model/  or  https://teachablemachine.withgoogle.com/models/XXXX/"></label>
+  <button id="load">Load model</button>
+</div>
+<div id="state" class="hint"></div>
+
+<div class="f">
+  <label>Min confidence <span id="thrV"></span><input type="range" id="thr" min="0.7" max="0.99" step="0.01"></label>
+  <label>Min lead over 2nd class <span id="marV"></span><input type="range" id="mar" min="0" max="0.6" step="0.05"></label>
+  <label><span><input type="checkbox" id="box"> Crop to detected box before classifying</span></label>
+</div>
+<p class="hint">Boxes come from a general object detector (COCO-SSD). It has no waste classes, so it only finds where an item is. The Teachable Machine model decides what the item is. If no box is found the classifier looks at the dashed square.</p>
+
+<h3>Record a trial</h3>
+<div class="f">
+  <label>Item<input type="text" id="item" size="14"></label>
+  <label>Physical item ID<input type="text" id="itemId" size="10"></label>
+  <label>True class
+    <select id="trueCls"></select></label>
+  <label>Lighting<select id="light"><option>Bright</option><option>Dim</option><option>Mixed</option></select></label>
+  <button id="rec">Record (Space)</button>
+  <button id="undo">Undo</button>
+  <button id="csv">Download CSV</button>
+  <button id="clr">Clear all</button>
+</div>
+<div class="f"><label>Show results for<select id="mSrc"><option value="camera">Camera trials</option><option value="upload">Image trials</option></select></label><span id="cnt"></span></div>
+<div id="metrics" class="scroll"></div>
+<div id="log"></div>
+</details>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const st = {
+  get(k, d) { try { const v = localStorage.getItem("wb." + k); return v === null ? d : v; } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem("wb." + k, v); } catch (e) {} }
+};
+
+// Taxonomy: exactly the five labels from the research brief. No other label is ever accepted.
+const CLASSES = ["Compostable", "Recyclable", "Non-Recyclable", "Special Waste", "Empty"];
+const BINS = CLASSES.slice(0, 3);                 // Special Waste has no bin: it is always staff-handled
+const norm = s => String(s).toLowerCase().replace(/[^a-z]/g, "");
+const CANON = Object.fromEntries(CLASSES.map(c => [norm(c), c]));
+
+const C = { STABLE_N: 4, STABLE_MS: 700, OPEN_MS: 3000, REARM_MS: 1000, STALL_MS: 1500,
+            FREEZE_MS: 1000, BEAT_MS: 1000, ACK_MS: 2500, ZONE: 0.7, BOX_MIN: 0.4, PAD: 0.15 };
+
+let det = null, clf = null, labels = null, info = "none";
+let thr = +st.get("thr", 0.9), mar = +st.get("mar", 0.3), useBox = st.get("box", "1") === "1";
+let stream = null, source = null;                 // source: "camera" | "upload" | null
+let gate = "BLOCK", armed = true, streak = 0, sCat = null, sAt = 0, openAt = 0, emptyAt = 0;
+let lastOk = 0, lastCT = -1, lastCTAt = 0, last = null, note = "";
+let port = null, wr = null, rd = null, lastSent = 0, lastCmd = "none", lastAck = "", lastAckAt = 0;
+let trials = []; try { trials = JSON.parse(st.get("trials", "[]")) || []; } catch (e) {}
+
+const video = $("video"), img = $("img"), cv = $("cv"), ctx = cv.getContext("2d"), vw = $("vw");
+const cc = document.createElement("canvas"); cc.width = cc.height = 224;
+const cx2 = cc.getContext("2d");
+const R = (code, msg, top) => ({ code, msg, top });
+const sel = () => document.querySelector("input[name=bin]:checked").value;
+
+// ---------- setup ----------
+$("bins").insertAdjacentHTML("beforeend", BINS.map(b =>
+  `<label><input type="radio" name="bin" value="${b}"><span>${b}</span></label>`).join(""));
+document.querySelector(`input[name=bin][value="${st.get("bin", "Recyclable")}"]`).checked = true;
+$("trueCls").innerHTML = [...CLASSES, "Out-of-scope"].map(c => `<option>${c}</option>`).join("");
+$("thr").value = thr; $("mar").value = mar; $("box").checked = useBox;
+$("tmUrl").value = st.get("tm", "");
+const syncLabels = () => { $("thrV").textContent = Math.round(thr * 100) + "%"; $("marV").textContent = Math.round(mar * 100) + "%"; };
+syncLabels();
+
+function log(m) {
+  const d = document.createElement("div");
+  d.textContent = new Date().toLocaleTimeString() + "  " + m;
+  $("log").prepend(d);
+  while ($("log").children.length > 40) $("log").lastChild.remove();
+}
+function setV(cls, title, msg) { $("verdict").className = cls; $("verdict").textContent = title; $("msg").textContent = msg || ""; }
+
+async function init() {
+  if (!window.tf || !window.cocoSsd) { setV("block", "LIBRARIES MISSING", "Could not load TensorFlow.js. Check the internet connection and reload."); return; }
+  try { det = await cocoSsd.load({ base: "lite_mobilenet_v2" }); }
+  catch (e) { console.error(e); $("state").textContent = "Box detector failed to load. Boxes are off."; }
+  if ($("tmUrl").value.trim()) await loadClf($("tmUrl").value.trim());
+  $("start").disabled = false;
+  idle();
+}
+function idle() {
+  setV("", clf ? "CAMERA OFF" : "NO MODEL", clf ? "Press Start camera." : "Boxes work, but the gate stays closed until a model is loaded (Research, Model URL).");
+}
+
+async function loadClf(url) {
+  clf = null; labels = null; info = "none";
+  try {
+    const b = url.endsWith("/") ? url : url + "/";
+    const m = await tf.loadLayersModel(b + "model.json");
+    const meta = await (await fetch(b + "metadata.json")).json();
+    const L = (meta.labels || []).map(l => CANON[norm(l)]);
+    if (L.length !== 5 || L.includes(undefined) || new Set(L).size !== 5)
+      throw new Error("labels must be exactly " + CLASSES.join(", ") + ". Found: " + (meta.labels || []).join(", "));
+    clf = m; labels = L; info = (meta.modelName || "model") + " " + (meta.timeStamp || "") + " " + b;
+    $("state").textContent = "Loaded: " + info;
+    log("Model loaded");
+  } catch (e) {
+    console.error(e);
+    $("state").textContent = "Model refused: " + (e.message || e) + " The gate stays closed.";
+  }
+}
+
+// ---------- see + decide ----------
+const zone = (W, H) => { const s = Math.min(W, H) * C.ZONE; return { x: (W - s) / 2, y: (H - s) / 2, s }; };
+
+async function analyze(el, W, H) {
+  const t0 = performance.now(), z = zone(W, H);
+  let boxes = [];
+  if (det) { try { boxes = (await det.detect(el, 6, C.BOX_MIN)).filter(b => b.class !== "person"); } catch (e) {} }
+  const inZ = boxes.filter(b => {
+    const x = b.bbox[0] + b.bbox[2] / 2, y = b.bbox[1] + b.bbox[3] / 2;
+    return x >= z.x && x <= z.x + z.s && y >= z.y && y <= z.y + z.s;
+  });
+  let r = { x: z.x, y: z.y, s: z.s };
+  if (useBox && inZ.length === 1) {
+    const [bx, by, bw, bh] = inZ[0].bbox, m = Math.min(W, H);
+    const s = Math.min(m, Math.max(bw, bh) * (1 + 2 * C.PAD));
+    r = { s, x: Math.min(Math.max(bx + bw / 2 - s / 2, 0), W - s), y: Math.min(Math.max(by + bh / 2 - s / 2, 0), H - s) };
+  }
+  let probs = null;
+  if (clf) {
+    cx2.drawImage(el, r.x, r.y, r.s, r.s, 0, 0, 224, 224);
+    probs = tf.tidy(() => Array.from(clf.predict(tf.browser.fromPixels(cc).toFloat().div(127.5).sub(1).expandDims(0)).dataSync()));
+  }
+  return { boxes, inZ, z, r, probs, W, H, ms: Math.round(performance.now() - t0) };
+}
+
+// Pure per-frame decision. Anything that is not a clear match for the selected bin is BLOCK.
+function judge(a) {
+  if (!clf || !a.probs) return R("nomodel", "No model loaded. The gate stays closed.");
+  if (a.inZ.length > 1) return R("multi", "One item at a time, please.");
+  const p = a.probs.map((v, i) => ({ c: labels[i], v })).sort((x, y) => y.v - x.v);
+  const top = p[0], sec = p[1];
+  if (top.c === "Empty") return R("empty", "Hold one item inside the box.", top);
+  if (top.v < thr || top.v - sec.v < mar) return R("unsure", "Not sure. Show it again or ask a teacher.", top);
+  if (top.c === "Special Waste") return R("special", "Staff only. Give this to a teacher.", top);
+  if (top.c !== sel()) return R("wrong", "Wrong bin. This goes in " + top.c + ".", top);
+  return R("match", "Correct bin.", top);
+}
+
+// ---------- gate: one grant per item, fail closed ----------
+const hwBad = n => port && (n - lastAckAt > C.ACK_MS);
+
+function step(j, now) {
+  note = "";
+  if (j.code === "match") {
+    if (j.top.c === sCat) streak++; else { sCat = j.top.c; streak = 1; sAt = now; }
+    if (gate === "BLOCK" && armed && streak >= C.STABLE_N && now - sAt >= C.STABLE_MS) {
+      if (hwBad(now)) note = "Gate controller is not replying. Ask a teacher.";
+      else grant(now);
+    }
+  } else {
+    streak = 0; sCat = null;
+    if (gate === "ALLOW" && j.code !== "empty") close(j.code);   // wrong / unsure / special / multi: close at once
+  }
+  if (!armed) {                                                  // after a grant: the zone must read empty before the next one
+    if (j.code === "empty") { if (!emptyAt) emptyAt = now; if (now - emptyAt >= C.REARM_MS) armed = true; }
+    else emptyAt = 0;
+  }
+}
+function grant(now) { gate = "ALLOW"; openAt = now; log("ALLOW " + (last && last.j.top ? last.j.top.c : "")); send("ALLOW"); }
+function close(why) {
+  const was = gate === "ALLOW";
+  gate = "BLOCK"; armed = false; emptyAt = 0; streak = 0; sCat = null;
+  if (was) log("BLOCK " + why);
+  send("BLOCK");
+}
+
+setInterval(() => {
+  const n = performance.now();
+  if (gate === "ALLOW") {
+    if (n - openAt > C.OPEN_MS) close("open time ended");
+    else if (source === "camera" && (n - lastOk > C.STALL_MS || n - lastCTAt > C.FREEZE_MS)) close("camera stalled");
+    else if (hwBad(n)) close("Arduino not replying");
+  }
+  if (port && n - lastSent >= C.BEAT_MS) send(gate);
+  renderHw(n);
+}, 250);
+
+// ---------- screen ----------
+function render(j) {
+  let cls, t, m = j.msg;
+  if (source === "upload") { cls = "sim"; t = j.code === "match" ? "WOULD ACCEPT" : "WOULD BLOCK"; m = "Image test only. The gate is never used. " + j.msg; }
+  else if (gate === "ALLOW") { cls = "accept"; t = "ACCEPT"; m = "Drop it in now." + (port ? "" : " (Simulation: no gate connected.)"); }
+  else if (j.code === "match") {
+    cls = "check"; t = "CHECKING";
+    m = note || (armed ? "Hold the item still." : "Take the item away, then show it again.");
+  } else { cls = "block"; t = "BLOCKED"; }
+  setV(cls, t, m);
+  const a = last.a, top = j.top;
+  const p = a.probs ? a.probs.map((v, i) => ({ c: labels[i], v })).sort((x, y) => y.v - x.v) : null;
+  $("read").textContent = (p ? `Reads as ${p[0].c} ${Math.round(p[0].v * 100)}% (next: ${p[1].c} ${Math.round(p[1].v * 100)}%)` : "No classifier")
+    + `  |  ${a.inZ.length} item box${a.inZ.length === 1 ? "" : "es"} in zone  |  ${a.ms} ms`;
+}
+
+function renderHw(n) {
+  if (!port) { $("hw").textContent = "Arduino: not connected. Simulation only: no command leaves this page. Physical gate position is not sensed."; return; }
+  const age = lastAckAt ? ((n - lastAckAt) / 1000).toFixed(1) + " s ago" : "no reply yet";
+  $("hw").textContent = `Arduino: connected. Last command ${lastCmd}. Reply "${lastAck || "-"}" (${age})${hwBad(n) ? " - NOT REPLYING" : ""}. A reply confirms the command only; physical gate position is not sensed.`;
+}
+
+function draw(a, j) {
+  cv.width = a.W; cv.height = a.H;
+  const lw = Math.max(2, a.W / 300), fs = Math.round(a.W / 34);
+  ctx.font = fs + "px system-ui, Arial"; ctx.textBaseline = "top";
+  const box = (x, y, w, h, dash, label) => {
+    ctx.setLineDash(dash ? [lw * 4, lw * 3] : []);
+    ctx.lineWidth = lw * 3; ctx.strokeStyle = "#000"; ctx.strokeRect(x, y, w, h);
+    ctx.lineWidth = lw; ctx.strokeStyle = "#fff"; ctx.strokeRect(x, y, w, h);
+    ctx.setLineDash([]);
+    if (label) {
+      const tw = ctx.measureText(label).width + 10, th = fs + 8, ty = y > th ? y - th : y;
+      ctx.fillStyle = "#000"; ctx.fillRect(x, ty, tw, th);
+      ctx.fillStyle = "#fff"; ctx.fillText(label, x + 5, ty + 4);
+    }
+  };
+  const z = a.z;
+  box(z.x, z.y, z.s, z.s, true, j.top ? `${j.top.c} ${Math.round(j.top.v * 100)}%` : "");
+  a.boxes.forEach(b => {
+    const inz = a.inZ.includes(b);
+    box(b.bbox[0], b.bbox[1], b.bbox[2], b.bbox[3], !inz, `${b.class} ${Math.round(b.score * 100)}%` + (inz ? "" : " (outside)"));
+  });
+}
+
+// ---------- camera ----------
+async function loop() {
+  if (source !== "camera") return;
+  const W = video.videoWidth, H = video.videoHeight, now = performance.now();
+  if (W) {
+    if (video.currentTime !== lastCT) { lastCT = video.currentTime; lastCTAt = now; }
+    try {
+      const a = await analyze(video, W, H);
+      if (source !== "camera") return;
+      let j = judge(a);
+      lastOk = performance.now();
+      if (lastOk - lastCTAt > C.FREEZE_MS) j = R("frozen", "The camera image is not updating.");
+      last = { a, j };
+      step(j, lastOk); draw(a, j); render(j);
+    } catch (e) { console.error(e); close("inference error"); setV("block", "BLOCKED", "Recognition error. Reload the page."); }
+  }
+  requestAnimationFrame(loop);
+}
+
+async function startCamera() {
+  stopCamera();
+  try { stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false }); }
+  catch (e) { setV("block", "NO CAMERA", "Allow camera access in the browser address bar, then press Start camera."); return; }
+  video.srcObject = stream; await video.play();
+  vw.style.aspectRatio = video.videoWidth + " / " + video.videoHeight;
+  video.hidden = false; img.hidden = true; cv.hidden = false;
+  stream.getVideoTracks()[0].onended = () => { close("camera lost"); stopCamera("Camera lost. Reconnect it and press Start camera."); };
+  source = "camera"; armed = true; last = null; lastOk = lastCTAt = performance.now();
+  loop();
+}
+function stopCamera(msg) {
+  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+  video.srcObject = null;
+  if (source === "camera") source = null;
+  close("camera stopped");
+  video.hidden = true; if (!img.src || img.hidden) cv.hidden = true;
+  if (msg) setV("block", "CAMERA OFF", msg); else idle();
+}
+
+// ---------- image test: simulation only ----------
+$("up").onclick = () => $("file").click();
+$("file").onchange = () => {
+  const f = $("file").files[0]; if (!f) return;
+  stopCamera(); source = "upload";
+  img.onload = async () => {
+    vw.style.aspectRatio = img.naturalWidth + " / " + img.naturalHeight;
+    img.hidden = false; cv.hidden = false;
+    try { const a = await analyze(img, img.naturalWidth, img.naturalHeight); last = { a, j: judge(a) }; draw(a, last.j); render(last.j); }
+    catch (e) { console.error(e); setV("block", "ERROR", "Could not read that image."); }
+  };
+  img.src = URL.createObjectURL(f); $("file").value = "";
+};
+function rejudge() {
+  if (source === "upload" && last) { last.j = judge(last.a); draw(last.a, last.j); render(last.j); }
+}
+
+// ---------- controls ----------
+$("start").onclick = startCamera;
+$("stop").onclick = () => { img.hidden = true; stopCamera(); };
+document.querySelectorAll("input[name=bin]").forEach(r => r.onchange = () => {
+  st.set("bin", sel()); if (gate === "ALLOW") close("bin changed"); rejudge();
+});
+$("thr").oninput = () => { thr = +$("thr").value; st.set("thr", thr); syncLabels(); rejudge(); };
+$("mar").oninput = () => { mar = +$("mar").value; st.set("mar", mar); syncLabels(); rejudge(); };
+$("box").onchange = () => { useBox = $("box").checked; st.set("box", useBox ? "1" : "0"); };
+$("load").onclick = async () => {
+  const u = $("tmUrl").value.trim(); st.set("tm", u);
+  if (gate === "ALLOW") close("model changed");
+  $("state").textContent = "Loading…"; await loadClf(u); idle();
+};
+
+// ---------- Arduino (Web Serial). ALLOW can only leave this page from the live camera path. ----------
+async function send(cmd) {
+  if (!wr) return;
+  if (cmd === "ALLOW" && source !== "camera") return;
+  lastSent = performance.now(); lastCmd = cmd;
+  try { await wr.write(new TextEncoder().encode(cmd + "\n")); } catch (e) { lost(); }
+}
+function lost() {
+  port = wr = rd = null; gate = "BLOCK"; armed = false; log("Arduino connection lost");
+  $("conn").textContent = "Connect Arduino";
+}
+async function readLoop(reader) {
+  const dec = new TextDecoder(); let buf = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read(); if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i; while ((i = buf.indexOf("\n")) >= 0) {
+        const m = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+        if (m.startsWith("OK:")) { lastAck = m; lastAckAt = performance.now(); }
+        else if (m.startsWith("WATCHDOG")) log("Arduino: " + m);
+      }
+    }
+  } catch (e) { lost(); }
+  finally { try { reader.releaseLock(); } catch (e) {} }
+}
+$("conn").onclick = async () => {
+  if (port) {
+    await send("BLOCK");
+    try { await rd.cancel(); } catch (e) {}
+    try { wr.releaseLock(); } catch (e) {}
+    try { await port.close(); } catch (e) {}
+    port = wr = rd = null; $("conn").textContent = "Connect Arduino"; return;
+  }
+  if (!navigator.serial) { alert("Web Serial needs Chrome or Edge on a computer."); return; }
+  try {
+    port = await navigator.serial.requestPort(); await port.open({ baudRate: 9600 });
+    wr = port.writable.getWriter(); rd = port.readable.getReader();
+    lastAckAt = 0; lastAck = ""; readLoop(rd); send("BLOCK");
+    $("conn").textContent = "Disconnect Arduino"; log("Arduino connected");
+  } catch (e) { console.error(e); port = wr = rd = null; }
+};
+if (navigator.serial) navigator.serial.addEventListener("disconnect", e => { if (e.target === port) lost(); });
+
+// ---------- trials + metrics ----------
+const COLS = ["id","time","source","arduino","model","threshold","margin","bin","item","item_id","true_class","lighting",
+  "boxes_in_zone","pred_class","top_conf","second_conf","gate_decision","last_command","expected","correct","infer_ms"];
+const save = () => st.set("trials", JSON.stringify(trials));
+
+function record() {
+  if (!last) { alert("Start the camera or load an image first."); return; }
+  const { a, j } = last, tc = $("trueCls").value, bin = sel();
+  const exp = tc === bin ? "ALLOW" : "BLOCK";
+  const dec = source === "camera" ? gate : (j.code === "match" ? "ALLOW" : "BLOCK");
+  const p = a.probs ? a.probs.map((v, i) => ({ c: labels[i], v })).sort((x, y) => y.v - x.v) : null;
+  const pred = ["match", "wrong", "special", "empty"].includes(j.code) ? j.top.c : "Unsure";
+  trials.push({ id: trials.length ? trials[trials.length - 1].id + 1 : 1, time: new Date().toISOString(), source,
+    arduino: port ? 1 : 0, model: info, threshold: thr, margin: mar, bin, item: $("item").value.trim(),
+    item_id: $("itemId").value.trim(), true_class: tc, lighting: $("light").value, boxes_in_zone: a.inZ.length,
+    pred_class: pred, top_conf: p ? +p[0].v.toFixed(3) : "", second_conf: p ? +p[1].v.toFixed(3) : "",
+    gate_decision: dec, last_command: lastCmd, expected: exp, correct: dec === exp ? 1 : 0, infer_ms: a.ms });
+  save(); renderTrials();
+}
+const cell = v => { const s = String(v ?? ""); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+function csv() {
+  if (!trials.length) { alert("No trials recorded yet."); return; }
+  const text = [COLS.join(",")].concat(trials.map(r => COLS.map(c => cell(r[c])).join(","))).join("\n") + "\n";
+  const el = document.createElement("a");
+  el.href = URL.createObjectURL(new Blob([text], { type: "text/csv" }));
+  el.download = "waste-bin-trials-" + new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "") + ".csv";
+  document.body.appendChild(el); el.click(); el.remove();
+}
+// k/n with a 95% Wilson interval; with zero events, the exact one-sided 95% upper bound
+function fmt(k, n) {
+  if (!n) return "-";
+  if (!k) return `0/${n} (upper bound ${(100 * (1 - Math.pow(0.05, 1 / n))).toFixed(1)}%)`;
+  const z = 1.96, p = k / n, d = 1 + z * z / n, c = (p + z * z / 2 / n) / d;
+  const h = z * Math.sqrt(p * (1 - p) / n + z * z / 4 / n / n) / d;
+  return `${k}/${n} = ${(p * 100).toFixed(0)}% (${(Math.max(0, c - h) * 100).toFixed(0)}-${(Math.min(1, c + h) * 100).toFixed(0)}%)`;
+}
+function renderTrials() {
+  $("cnt").textContent = trials.length + " trial" + (trials.length === 1 ? "" : "s") + " saved in this browser. Download the CSV often.";
+  const rows = trials.filter(r => r.source === $("mSrc").value);
+  if (!rows.length) { $("metrics").innerHTML = ""; return; }
+  const T = [...CLASSES, "Out-of-scope"], P = [...CLASSES, "Unsure"];
+  const m = {}; T.forEach(t => { m[t] = {}; P.forEach(p => m[t][p] = 0); });
+  rows.forEach(r => { if (m[r.true_class]) m[r.true_class][P.includes(r.pred_class) ? r.pred_class : "Unsure"]++; });
+  let h = `<table><tr><th>True \\ Said</th>${P.map(p => `<th>${p}</th>`).join("")}<th>Recall</th></tr>`;
+  T.forEach(t => {
+    const n = P.reduce((s, p) => s + m[t][p], 0);
+    h += `<tr><td>${t}</td>${P.map(p => `<td class="${t === p ? "d" : ""}">${m[t][p]}</td>`).join("")}<td>${P.includes(t) ? fmt(m[t][t], n) : "-"}</td></tr>`;
+  });
+  h += `<tr><td>Precision</td>${P.map(p => {
+    const col = T.reduce((s, t) => s + m[t][p], 0);
+    return `<td>${T.includes(p) && p !== "Unsure" ? fmt(m[p][p], col) : "-"}</td>`; }).join("")}<td></td></tr></table>`;
+  const wrong = rows.filter(r => r.expected === "BLOCK"), right = rows.filter(r => r.expected === "ALLOW");
+  const oos = rows.filter(r => r.true_class === "Out-of-scope");
+  const ms = rows.map(r => r.infer_ms).sort((x, y) => x - y);
+  h += `<table>
+    <tr><td>False-allow (wrong item let in)</td><td>${fmt(wrong.filter(r => r.gate_decision === "ALLOW").length, wrong.length)}</td></tr>
+    <tr><td>False-block (right item stopped)</td><td>${fmt(right.filter(r => r.gate_decision === "BLOCK").length, right.length)}</td></tr>
+    <tr><td>Out-of-scope items blocked</td><td>${oos.length ? fmt(oos.filter(r => r.gate_decision === "BLOCK").length, oos.length) : "-"}</td></tr>
+    <tr><td>Recognition time, median</td><td>${ms[Math.floor(ms.length / 2)]} ms</td></tr></table>
+    <p class="hint">Repeated presentations of the same physical item are not independent samples. Test many different items, and only items never used for training.</p>`;
+  $("metrics").innerHTML = h;
+}
+$("mSrc").onchange = renderTrials;
+$("rec").onclick = record;
+$("undo").onclick = () => { trials.pop(); save(); renderTrials(); };
+$("csv").onclick = csv;
+$("clr").onclick = () => { if (trials.length && confirm("Delete all " + trials.length + " trials? Download the CSV first.")) { trials = []; save(); renderTrials(); } };
+document.addEventListener("keydown", e => {
+  const t = document.activeElement && document.activeElement.tagName;
+  if (e.code === "Space" && !["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(t)) { e.preventDefault(); record(); }
+});
+
+renderTrials();
+init();
+</script>
+</body>
+</html>
